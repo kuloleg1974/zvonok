@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Видеосвязь v2</title>
+<title>Видеосвязь v3</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; background: #0e1014; color: #fff; font: 16px/1.4 system-ui, sans-serif; }
@@ -19,7 +19,7 @@
   #local { position: absolute; right: 12px; top: 12px; width: 28vw; max-width: 180px;
            border-radius: 10px; background: #1c1f26; }
   #local.front { transform: scaleX(-1); }
-  #state { position: absolute; left: 12px; top: 12px; max-width: 62vw; padding: 8px 12px;
+  #state { position: absolute; left: 12px; top: 12px; max-width: 66vw; max-height: 70vh; overflow: auto; padding: 8px 12px;
            background: rgba(0,0,0,.6); border-radius: 10px; font-size: 14px; white-space: pre-line; }
   #bar { position: absolute; left: 0; right: 0; bottom: calc(16px + env(safe-area-inset-bottom));
          display: flex; justify-content: center; gap: 8px; padding: 0 8px; }
@@ -35,14 +35,14 @@
   <input id="code" autocomplete="off" autocapitalize="off" spellcheck="false">
   <button id="go">Позвонить</button>
   <p id="problem"></p>
-  <small>v2 · пробная версия</small>
+  <small>v3 · диагностика</small>
 </div>
 
 <div id="call" hidden>
   <video id="remote" autoplay playsinline></video>
   <video id="local" class="front" autoplay playsinline muted></video>
   <div id="state"></div>
-  <small style="position:absolute;right:12px;bottom:calc(76px + env(safe-area-inset-bottom))">v2</small>
+  <small style="position:absolute;right:12px;bottom:calc(76px + env(safe-area-inset-bottom))">v3</small>
   <div id="bar">
     <button id="mic">Микрофон</button>
     <button id="cam">Камера</button>
@@ -69,6 +69,14 @@ const myId = Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toStri
 let active = false, stream = null, facing = 'user', wake = null;
 let links = [], key = null, topic = '';
 const seen = new Set();
+const log = [], counts = {};
+const NAMES = { hello: 'привет', offer: 'приглашение', answer: 'ответ', bye: 'выход' };
+// журнал на экране: одинаковые события не повторяются, а считаются
+function note_(text) {
+  if (!(text in counts)) { counts[text] = 0; log.push(text); if (log.length > 14) delete counts[log.shift()]; }
+  counts[text]++;
+  show();
+}
 let pc = null, peer = null, sid = null, myDescription = null, lostTimer = null, connectTimer = null;
 let queue = Promise.resolve();
 let note = '';
@@ -79,7 +87,7 @@ try { $('code').value = localStorage.getItem('room') || ''; } catch (e) {}
 function show(text) {
   if (text !== undefined) note = text;
   const marks = BROKERS.map((s, i) => s.name + (links[i] && links[i].ok ? ' ✓' : ' ✗')).join('  ');
-  $('state').textContent = (brokerOk() ? '● сервер встречи на связи' : '○ нет связи с сервером встречи') + '\n' + marks + '\n' + note;
+  $('state').textContent = (brokerOk() ? '● сервер встречи на связи' : '○ нет связи с сервером встречи') + '\n' + marks + '\n' + note + '\nя: ' + myId.slice(0, 4) + '\n' + log.map(t => t + ' ×' + counts[t]).join('\n');
 }
 
 // ---------- Небольшой клиент MQTT поверх WebSocket ----------
@@ -149,6 +157,7 @@ async function send(message) {
   const data = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key,
     enc.encode(JSON.stringify({ ...message, from: myId }))));
   publish(packet(0x30, [...str(topic), ...iv, ...data]));
+  note_('→ ' + NAMES[message.type] + (message.sdp ? ' ' + Math.ceil(data.length / 1024) + ' КБ' : ''));
 }
 function hello() { if (active && brokerOk()) send({ type: 'hello' }); }
 
@@ -170,6 +179,8 @@ function newConnection() {
     $('remote').srcObject = e.streams[0];
     $('remote').play().catch(() => show('Нажмите на экран, чтобы включить звук'));
   };
+  c.addEventListener('connectionstatechange', () => note_('связь: ' + c.connectionState));
+  c.addEventListener('icecandidate', e => { if (e.candidate) note_('мой адрес: ' + e.candidate.type); });
   c.onconnectionstatechange = async () => {
     clearTimeout(lostTimer);
     if (c.connectionState === 'connected') {
@@ -185,7 +196,7 @@ function newConnection() {
     }
   };
   connectTimer = setTimeout(() => {
-    if (pc === c && !connected()) dropPeer('Долго не соединяется. Пробую снова…');
+    if (pc === c && !connected()) note_('тайм-аут 25 с'), dropPeer('Долго не соединяется. Пробую снова…');
   }, 25000);
   return c;
 }
@@ -219,7 +230,8 @@ async function handle(payload) {
   try {
     m = JSON.parse(dec.decode(await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: payload.slice(0, 12) }, key, payload.slice(12))));
-  } catch (e) { return; }
+  } catch (e) { note_('← чужое или повреждённое'); return; }
+  if (m.from !== myId) note_('← ' + NAMES[m.type] + ' от ' + m.from.slice(0, 4));
   if (m.from === myId || (m.to && m.to !== myId)) return;
   // Разговор только вдвоём: пока соединены, остальных не слушаем
   if (connected() && m.from !== peer) return;
@@ -283,6 +295,8 @@ $('go').onclick = async () => {
   }
   try { localStorage.setItem('room', code); } catch (e) {}
   await prepare(code);
+  log.length = 0;
+  for (const k in counts) delete counts[k];
   active = true;
   $('local').srcObject = stream;
   $('start').hidden = true;
