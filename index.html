@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Видеосвязь</title>
+<title>Видеосвязь v2</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; background: #0e1014; color: #fff; font: 16px/1.4 system-ui, sans-serif; }
@@ -35,13 +35,14 @@
   <input id="code" autocomplete="off" autocapitalize="off" spellcheck="false">
   <button id="go">Позвонить</button>
   <p id="problem"></p>
-  <small>v1 · пробная версия</small>
+  <small>v2 · пробная версия</small>
 </div>
 
 <div id="call" hidden>
   <video id="remote" autoplay playsinline></video>
   <video id="local" class="front" autoplay playsinline muted></video>
   <div id="state"></div>
+  <small style="position:absolute;right:12px;bottom:calc(76px + env(safe-area-inset-bottom))">v2</small>
   <div id="bar">
     <button id="mic">Микрофон</button>
     <button id="cam">Камера</button>
@@ -52,7 +53,11 @@
 
 <script>
 'use strict';
-const BROKER = 'wss://broker.hivemq.com:8884/mqtt';
+const BROKERS = [
+  { name: 'HiveMQ', url: 'wss://broker.hivemq.com:8884/mqtt' },
+  { name: 'EMQX', url: 'wss://broker.emqx.io:8084/mqtt' },
+  { name: 'Mosquitto', url: 'wss://test.mosquitto.org:8081' }
+];
 const ICE = [
   { urls: 'stun:stun.rtc.yandex.net:3478' },
   { urls: 'stun:stun.cloudflare.com:3478' }
@@ -62,7 +67,8 @@ const enc = new TextEncoder(), dec = new TextDecoder();
 const myId = Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toString(16).padStart(2, '0')).join('');
 
 let active = false, stream = null, facing = 'user', wake = null;
-let ws = null, key = null, topic = '', brokerOk = false, buffer = new Uint8Array(0);
+let links = [], key = null, topic = '';
+const seen = new Set();
 let pc = null, peer = null, sid = null, myDescription = null, lostTimer = null, connectTimer = null;
 let queue = Promise.resolve();
 let note = '';
@@ -72,7 +78,8 @@ try { $('code').value = localStorage.getItem('room') || ''; } catch (e) {}
 // ---------- Состояние на экране ----------
 function show(text) {
   if (text !== undefined) note = text;
-  $('state').textContent = (brokerOk ? '● сервер встречи на связи' : '○ нет связи с сервером встречи') + '\n' + note;
+  const marks = BROKERS.map((s, i) => s.name + (links[i] && links[i].ok ? ' ✓' : ' ✗')).join('  ');
+  $('state').textContent = (brokerOk() ? '● сервер встречи на связи' : '○ нет связи с сервером встречи') + '\n' + marks + '\n' + note;
 }
 
 // ---------- Небольшой клиент MQTT поверх WebSocket ----------
@@ -83,24 +90,26 @@ function packet(header, body) {
   do { let d = n % 128; n = Math.floor(n / 128); out.push(n ? d | 128 : d); } while (n);
   return new Uint8Array([...out, ...body]);
 }
-function openBroker() {
+function brokerOk() { return links.some(l => l.ok); }
+function openBroker(i) {
   if (!active) return;
-  buffer = new Uint8Array(0);
-  const socket = ws = new WebSocket(BROKER, 'mqtt');
+  const link = links[i] = { ok: false, buffer: new Uint8Array(0), ws: new WebSocket(BROKERS[i].url, 'mqtt') };
+  const socket = link.ws;
   socket.binaryType = 'arraybuffer';
   socket.onopen = () => socket.send(packet(0x10, [...str('MQTT'), 4, 2, 0, 60, ...str('z' + myId)]));
-  socket.onmessage = e => { if (ws === socket) receive(new Uint8Array(e.data)); };
+  socket.onmessage = e => { if (links[i] === link) receive(link, new Uint8Array(e.data)); };
   socket.onclose = () => {
-    if (ws !== socket) return;
-    brokerOk = false; show();
-    setTimeout(() => { if (ws === socket) openBroker(); }, 3000);
+    if (links[i] !== link) return;
+    link.ok = false; show();
+    setTimeout(() => { if (links[i] === link) openBroker(i); }, 3000);
   };
 }
-function receive(chunk) {
-  const joined = new Uint8Array(buffer.length + chunk.length);
-  joined.set(buffer); joined.set(chunk, buffer.length);
-  buffer = joined;
+function receive(link, chunk) {
+  const joined = new Uint8Array(link.buffer.length + chunk.length);
+  joined.set(link.buffer); joined.set(chunk, link.buffer.length);
+  link.buffer = joined;
   for (;;) {
+    const buffer = link.buffer;
     let length = 0, factor = 1, i = 1, digit;
     do {
       if (i >= buffer.length) return;
@@ -108,14 +117,22 @@ function receive(chunk) {
     } while (digit & 128);
     if (buffer.length < i + length) return;
     const type = buffer[0] >> 4, body = buffer.slice(i, i + length);
-    buffer = buffer.slice(i + length);
-    if (type === 2 && body[1] === 0) ws.send(packet(0x82, [0, 1, ...str(topic), 0]));
-    if (type === 9) { brokerOk = true; show(); hello(); }
+    link.buffer = buffer.slice(i + length);
+    if (type === 2 && body[1] === 0) link.ws.send(packet(0x82, [0, 1, ...str(topic), 0]));
+    if (type === 9) { link.ok = true; show(); hello(); }
     if (type === 3) {
       const payload = body.slice(2 + (body[0] << 8 | body[1]));
+      // одно и то же сообщение приходит через несколько серверов: берём только первое
+      const id = payload.slice(0, 12).join(',');
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (seen.size > 500) seen.delete(seen.values().next().value);
       queue = queue.then(() => handle(payload)).catch(e => show('Ошибка: ' + e.message));
     }
   }
+}
+function publish(bytes) {
+  for (const l of links) if (l.ok && l.ws.readyState === 1) l.ws.send(bytes);
 }
 
 // ---------- Шифрование служебных сообщений кодом комнаты ----------
@@ -127,13 +144,13 @@ async function prepare(code) {
   topic = 'zvonok/' + Array.from(bits.slice(16, 28), b => b.toString(16).padStart(2, '0')).join('');
 }
 async function send(message) {
-  if (!ws || ws.readyState !== 1) return;
+  if (!brokerOk()) return;
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const data = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key,
     enc.encode(JSON.stringify({ ...message, from: myId }))));
-  if (ws.readyState === 1) ws.send(packet(0x30, [...str(topic), ...iv, ...data]));
+  publish(packet(0x30, [...str(topic), ...iv, ...data]));
 }
-function hello() { if (active && brokerOk) send({ type: 'hello' }); }
+function hello() { if (active && brokerOk()) send({ type: 'hello' }); }
 
 // ---------- Соединение двух телефонов ----------
 function connected() { return pc && pc.connectionState === 'connected'; }
@@ -271,12 +288,12 @@ $('go').onclick = async () => {
   $('start').hidden = true;
   $('call').hidden = false;
   show('Жду собеседника…');
-  openBroker();
+  BROKERS.forEach((s, i) => openBroker(i));
   keepAwake();
 };
 
 setInterval(() => { if (active && !connected()) hello(); }, 3000);
-setInterval(() => { if (ws && ws.readyState === 1) ws.send(new Uint8Array([0xC0, 0])); }, 25000);
+setInterval(() => { publish(new Uint8Array([0xC0, 0])); }, 25000);
 
 $('remote').onclick = () => $('remote').play().then(() => { if (connected()) show('Соединено'); }).catch(() => {});
 
@@ -316,8 +333,8 @@ async function hangUp() {
   await send({ type: 'bye' });
   active = false;
   dropPeer();
-  const socket = ws; ws = null; brokerOk = false;
-  if (socket) socket.close();
+  const old = links; links = [];
+  old.forEach(l => l.ws.close());
   stream.getTracks().forEach(t => t.stop());
   if (wake) wake.release().catch(() => {});
   $('call').hidden = true;
