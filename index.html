@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Видеосвязь v3</title>
+<title>Видеосвязь v4</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; background: #0e1014; color: #fff; font: 16px/1.4 system-ui, sans-serif; }
@@ -35,14 +35,14 @@
   <input id="code" autocomplete="off" autocapitalize="off" spellcheck="false">
   <button id="go">Позвонить</button>
   <p id="problem"></p>
-  <small>v3 · диагностика</small>
+  <small>v4 · пробная версия</small>
 </div>
 
 <div id="call" hidden>
   <video id="remote" autoplay playsinline></video>
   <video id="local" class="front" autoplay playsinline muted></video>
   <div id="state"></div>
-  <small style="position:absolute;right:12px;bottom:calc(76px + env(safe-area-inset-bottom))">v3</small>
+  <small style="position:absolute;right:12px;bottom:calc(76px + env(safe-area-inset-bottom))">v4</small>
   <div id="bar">
     <button id="mic">Микрофон</button>
     <button id="cam">Камера</button>
@@ -151,13 +151,41 @@ async function prepare(code) {
   key = await crypto.subtle.importKey('raw', bits.slice(0, 16), 'AES-GCM', false, ['encrypt', 'decrypt']);
   topic = 'zvonok/' + Array.from(bits.slice(16, 28), b => b.toString(16).padStart(2, '0')).join('');
 }
+// Крупные сообщения теряются в некоторых сетях: сжимаем и шлём частями
+const PART = 700, parts = new Map();
+async function pipe(data, stream) {
+  return new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(stream)).arrayBuffer());
+}
 async function send(message) {
+  if (!message.sdp) return post(message);
+  const packed = btoa(String.fromCharCode(...await pipe(JSON.stringify(message), new CompressionStream('deflate-raw'))));
+  const n = Math.ceil(packed.length / PART);
+  note_('→ ' + NAMES[message.type] + ', частей: ' + n);
+  for (let i = 0; i < n; i++) {
+    await post({ type: 'part', id: message.type + message.sid, kind: message.type, i, n,
+      data: packed.slice(i * PART, (i + 1) * PART), to: message.to });
+    await new Promise(r => setTimeout(r, 120));
+  }
+}
+async function assemble(m) {
+  const id = m.from + m.id;
+  if (!parts.has(id)) parts.set(id, []);
+  const list = parts.get(id);
+  list[m.i] = m.data;
+  note_('← ' + NAMES[m.kind] + ', часть ' + (m.i + 1) + '/' + m.n);
+  if (list.filter(Boolean).length < m.n) return null;
+  parts.delete(id);
+  const raw = Uint8Array.from(atob(list.join('')), c => c.charCodeAt(0));
+  const text = dec.decode(await pipe(raw, new DecompressionStream('deflate-raw')));
+  return { ...JSON.parse(text), from: m.from };
+}
+async function post(message) {
   if (!brokerOk()) return;
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const data = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key,
     enc.encode(JSON.stringify({ ...message, from: myId }))));
   publish(packet(0x30, [...str(topic), ...iv, ...data]));
-  note_('→ ' + NAMES[message.type] + (message.sdp ? ' ' + Math.ceil(data.length / 1024) + ' КБ' : ''));
+  if (message.type !== 'part') note_('→ ' + NAMES[message.type]);
 }
 function hello() { if (active && brokerOk()) send({ type: 'hello' }); }
 
@@ -231,10 +259,11 @@ async function handle(payload) {
     m = JSON.parse(dec.decode(await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: payload.slice(0, 12) }, key, payload.slice(12))));
   } catch (e) { note_('← чужое или повреждённое'); return; }
-  if (m.from !== myId) note_('← ' + NAMES[m.type] + ' от ' + m.from.slice(0, 4));
   if (m.from === myId || (m.to && m.to !== myId)) return;
   // Разговор только вдвоём: пока соединены, остальных не слушаем
   if (connected() && m.from !== peer) return;
+  if (m.type === 'part' && !(m = await assemble(m))) return;
+  note_('← ' + NAMES[m.type] + ' от ' + m.from.slice(0, 4));
 
   if (m.type === 'bye') {
     if (m.from === peer) dropPeer('Собеседник вышел. Жду…');
@@ -296,6 +325,7 @@ $('go').onclick = async () => {
   try { localStorage.setItem('room', code); } catch (e) {}
   await prepare(code);
   log.length = 0;
+  parts.clear();
   for (const k in counts) delete counts[k];
   active = true;
   $('local').srcObject = stream;
